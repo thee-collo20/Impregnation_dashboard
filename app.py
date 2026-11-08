@@ -13,6 +13,7 @@ except ImportError:
 
 
 POLL_INTERVAL_SECONDS = 2
+CHART_REFRESH_SECONDS = 10
 MAX_CHART_SAMPLES = 120
 MAX_READ_ATTEMPTS = 3
 RETRY_BASE_SECONDS = 0.25
@@ -34,11 +35,20 @@ st.markdown(
 )
 
 
+def get_chart_history():
+    """Return this user's bounded chart history, creating it if needed."""
+    history = st.session_state.get("ticks")
+    if not isinstance(history, deque):
+        history = deque(history or (), maxlen=MAX_CHART_SAMPLES)
+        st.session_state.ticks = history
+    return history
+
+
 @st.cache_data(ttl=POLL_INTERVAL_SECONDS, show_spinner=False)
 def read_plc_snapshot():
     """Read one PLC snapshot, retrying transient failures with bounded backoff."""
     if FactoryPLC is None:
-        return None, "pymodbus is unavailable"
+        return None, "pymodbus is unavailable", datetime.now()
 
     last_error = "PLC read failed"
     for attempt in range(MAX_READ_ATTEMPTS):
@@ -46,7 +56,8 @@ def read_plc_snapshot():
         try:
             if not plc.connect():
                 raise ConnectionError("PLC connection failed")
-            return plc.read_all(), None
+            snapshot = plc.read_all()
+            return snapshot, None, datetime.now()
         except Exception as exc:
             last_error = str(exc)
         finally:
@@ -57,11 +68,14 @@ def read_plc_snapshot():
         if attempt + 1 < MAX_READ_ATTEMPTS:
             time.sleep(RETRY_BASE_SECONDS * (2**attempt))
 
-    return None, last_error
+    return None, last_error, datetime.now()
 
 
 def render_dashboard():
-    snapshot, read_error = read_plc_snapshot()
+    # The live fragment updates values frequently, while the separate chart
+    # fragment only rebuilds the visualization every CHART_REFRESH_SECONDS.
+    history = get_chart_history()
+    snapshot, read_error, snapshot_time = read_plc_snapshot()
     now = datetime.now()
     st.markdown("BIASHARA MASTERS SAWMILL")
 
@@ -95,6 +109,17 @@ def render_dashboard():
     sensor_data = sensors.process_sensors(snapshot["descrete"], snapshot["input_regs"])
     alert_list = alarms.evaluate_alarms(oven_data, motor_data, sensor_data)
 
+    # read_plc_snapshot is cached, so only append once for each newly-read
+    # snapshot rather than duplicating the same cached values on every rerun.
+    if st.session_state.get("last_chart_snapshot_time") != snapshot_time:
+        history.append(
+            {
+                f"Oven-{i + 1}": oven_data[f"oven{i + 1}"]["actual"]
+                for i in range(6)
+            }
+        )
+        st.session_state.last_chart_snapshot_time = snapshot_time
+
     cols = st.columns(3)
     for i in range(6):
         oven = oven_data[f"oven{i + 1}"]
@@ -103,25 +128,6 @@ def render_dashboard():
             f"{oven['actual']} Celsius",
             f"{oven['delta']:+.1f} Celsius vs {oven['setpoint']} Celsius",
         )
-
-    # deque(maxlen=...) bounds memory automatically, avoiding list slicing/copies.
-    history = st.session_state.get("ticks")
-    if not isinstance(history, deque):
-        history = deque(history or (), maxlen=MAX_CHART_SAMPLES)
-        st.session_state.ticks = history
-    history.append(
-        {
-            f"Oven-{i + 1}": oven_data[f"oven{i + 1}"]["actual"]
-            for i in range(6)
-        }
-    )
-
-    chart_data = {
-        f"Oven-{i + 1}": [sample[f"Oven-{i + 1}"] for sample in history]
-        for i in range(6)
-    }
-    st.subheader("Temperature trend — recent PLC polls")
-    st.line_chart(chart_data, height=300)
 
     _, state_col = st.columns([2, 1])
     with state_col:
@@ -141,12 +147,32 @@ def render_dashboard():
     st.markdown("BIASHARA MASTERS CONTROL v1.0.0 | a product of KUTSWAINC.")
 
 
+def render_temperature_chart():
+    history = get_chart_history()
+    st.subheader("Temperature trend — recent PLC polls")
+    if not history:
+        st.info("Waiting for the first PLC snapshot.")
+        return
+
+    chart_data = {
+        f"Oven-{i + 1}": [sample[f"Oven-{i + 1}"] for sample in history]
+        for i in range(6)
+    }
+    st.line_chart(chart_data, height=300)
+
+
 if hasattr(st, "fragment"):
     @st.fragment(run_every=POLL_INTERVAL_SECONDS)
     def live_dashboard():
         render_dashboard()
 
+    @st.fragment(run_every=CHART_REFRESH_SECONDS)
+    def temperature_chart():
+        render_temperature_chart()
+
     live_dashboard()
+    temperature_chart()
 else:
     # Older Streamlit versions render once; avoid a blocking sleep/rerun loop.
     render_dashboard()
+    render_temperature_chart()
